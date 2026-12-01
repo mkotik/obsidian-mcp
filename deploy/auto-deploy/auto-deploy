@@ -8,7 +8,18 @@ NAME=${1:?usage: auto-deploy NAME}
 CONF=/etc/auto-deploy/$NAME.conf
 [ -f "$CONF" ] || { echo "no config $CONF"; exit 2; }
 # shellcheck disable=SC1090
-. "$CONF"   # REMOTE LIVE_DIR LIVE_OWNER SERVICES UNIT_FILES TEST_CMD HEALTH [NPM_CI_FLAGS]
+. "$CONF"   # REMOTE LIVE_DIR LIVE_OWNER SERVICES UNIT_FILES TEST_CMD HEALTH [NPM_CI_FLAGS] [APP_DIR]
+# APP_DIR (optional): deploy only this subdirectory of the repo (monorepos).
+# Its contents become LIVE_DIR; npm ci, build, tests and UNIT_FILES are all
+# relative to it. Commits that leave it unchanged are recorded without a restart.
+APP_DIR=${APP_DIR:-}
+if [ -n "$APP_DIR" ]; then
+  APP_DIR=${APP_DIR%/}
+  case "$APP_DIR" in
+    /*|*..*|.*) echo "[$NAME] invalid APP_DIR"; exit 2 ;;
+  esac
+  [[ "$APP_DIR" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "[$NAME] invalid APP_DIR"; exit 2; }
+fi
 STATE=/var/lib/auto-deploy
 SRC=/var/lib/deploy/src/$NAME
 BUILD=/var/lib/deploy/build/$NAME
@@ -28,6 +39,17 @@ as_deploy git -C "$SRC" fetch -q origin main || { log "FAILED: fetch (network or
 NEW=$(as_deploy git -C "$SRC" rev-parse origin/main)
 CUR=$(cat "$STATE/$NAME.deployed" 2>/dev/null || echo none)
 [ "$NEW" = "$CUR" ] && [ "${FORCE:-0}" != 1 ] && exit 0
+TREE="$NEW"   # what gets exported: the whole commit, or just APP_DIR's tree
+if [ -n "$APP_DIR" ]; then
+  TREE="$NEW:$APP_DIR"
+  [ "$(as_deploy git -C "$SRC" cat-file -t "$TREE" 2>/dev/null)" = tree ] || { log "FAILED: $APP_DIR not found in ${NEW:0:12}"; exit 1; }
+  # main moved but this app's files did not: record it and skip the rebuild/restart.
+  if [ "$CUR" != none ] && [ "${FORCE:-0}" != 1 ] &&
+     [ "$(as_deploy git -C "$SRC" rev-parse "$TREE")" = "$(as_deploy git -C "$SRC" rev-parse --verify -q "$CUR:$APP_DIR")" ]; then
+    echo "$NEW" > "$STATE/$NAME.deployed"; rm -f "$STATE/$NAME.failed"
+    exit 0
+  fi
+fi
 if [ "$(cat "$STATE/$NAME.failed" 2>/dev/null)" = "$NEW" ] && [ "${FORCE:-0}" != 1 ]; then
   exit 0   # this commit already failed; wait for the next one instead of retrying every few minutes
 fi
@@ -37,7 +59,7 @@ fail() { log "FAILED at $1 for ${NEW:0:12}; live version unchanged"; [ -f "$BLOG
 
 # ---- build and test as `deploy`, outside the live directory
 as_deploy rm -rf "$BUILD"; as_deploy mkdir -p "$BUILD"; : > "$BLOG"; chown deploy:deploy "$BLOG"
-as_deploy bash -c "git -C '$SRC' archive '$NEW' | tar -x -C '$BUILD'" >>"$BLOG" 2>&1 || fail export
+as_deploy bash -c "git -C '$SRC' archive '$TREE' | tar -x -C '$BUILD'" >>"$BLOG" 2>&1 || fail export
 as_deploy bash -c "cd '$BUILD' && npm ci --no-audit --no-fund --loglevel=error ${NPM_CI_FLAGS:-}" >>"$BLOG" 2>&1 || fail "npm ci"
 as_deploy bash -c "cd '$BUILD' && npm run -s build" >>"$BLOG" 2>&1 || fail build
 if [ -n "${TEST_CMD:-}" ]; then
