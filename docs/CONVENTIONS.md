@@ -6,7 +6,8 @@ Read this before adding a new one.
 This repo is the Obsidian MCP server plus the deploy files for the shared host.
 The host, the tunnel, and the Cloudflare account are shared infrastructure; each
 MCP is a tenant on top of that. The iMessage tenant lives in its own repo
-(`imessage-server`).
+(`imessage-server`). The zComments analytics tenant lives in the `zcomments`
+monorepo, folder `zcomments-mcp/` (deployed with `APP_DIR`, see Deployment).
 
 ---
 
@@ -69,7 +70,8 @@ Every service binds to `127.0.0.1` on its own port. Nothing binds `0.0.0.0`.
 | 3000 | obsidian mcp | in use |
 | 3100 | imessage ingest | in use |
 | 3200 | imessage mcp | in use |
-| 3300 | *(next tenant)* | free |
+| 3300 | zcomments mcp | reserved (not yet deployed) |
+| 3400 | *(next tenant)* | free |
 | 20241 | cloudflared metrics | in use (not ours) |
 
 ---
@@ -205,6 +207,7 @@ routable while Access is not in front of it:
 | Obsidian MCP | `obsidian.example.com` → `127.0.0.1:3000` |
 | iMessage ingest | `imessage-ingest.example.com` → `127.0.0.1:3100` |
 | iMessage MCP | `imessage.example.com` → `127.0.0.1:3200` |
+| zComments MCP | `zcomments.example.com` → `127.0.0.1:3300` (planned; read-only analytics, Access app `zcomments-mcp`) |
 | Access apps | `obsidian-mcp` and `imessage-mcp` (`owner-only`); `imessage-ingest` (service token); `obsidian-drop` (path `/drop`, Bypass, presigned uploads) |
 
 ### Shared code is still not extracted
@@ -252,10 +255,21 @@ When `main` moves, `auto-deploy <name>`:
    never run as root;
 3. snapshots the live directory, rsyncs the build in, restarts the services in
    order, and health-checks them (obsidian: unauthenticated `POST /mcp` → 401;
-   imessage: `/health` on 3100 and 3200);
+   imessage: `/health` on 3100 and 3200; zcomments: unauthenticated
+   `POST /mcp` on 3300 → 401);
 4. on any failure **rolls back** to the snapshot, records the commit as failed so
    it is not retried every 3 minutes, and exits non-zero. A later commit, or
    `sudo FORCE=1 auto-deploy <name>`, tries again.
+
+**Monorepos: `APP_DIR`.** A tenant that lives in a subfolder of a larger repo
+sets `APP_DIR=<folder>` in its config. Only that folder's tree is exported, so
+its contents become `LIVE_DIR`, and `npm ci`, the build, the tests and
+`UNIT_FILES` are all relative to it. When `main` moves but the folder's tree
+is unchanged (another app in the monorepo changed), the new commit is recorded
+as deployed without a rebuild or restart. `APP_DIR` must be a relative path
+with no `..` or leading dot. If the folder disappears from `main`, the run
+fails and the live version is left alone. Configs without `APP_DIR` behave
+exactly as before. First user: `zcomments-mcp.conf` (`APP_DIR=zcomments-mcp`).
 
 Unit files are **never** installed automatically — they run as root and carry
 the hardening, so a change to one is flagged in the log (`NOTE: … differs from
